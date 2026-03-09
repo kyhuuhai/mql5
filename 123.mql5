@@ -1,0 +1,397 @@
+//+------------------------------------------------------------------+
+//|                                                   STFX_123_EA.mq5|
+//|                                    Chiến lược Mô Hình 1-2-3 STFX|
+//+------------------------------------------------------------------+
+#property copyright "TraderViet"
+#property version   "1.00"
+#property description "EA giao dịch theo phương pháp STFX (Spartan Trader FX)"
+
+#include <Trade\Trade.mqh>
+
+// --- Input Parameters ---
+// Risk management
+input double   InpBaseRiskPercent  = 1.0;        // % rủi ro cơ bản (tổng 3 lô)
+input int      InpMagicNumber       = 202403;     // Magic number
+
+// Trading parameters
+input int      InpEMAFast           = 12;         // EMA fast
+input int      InpEMASlow           = 36;         // EMA slow
+input int      InpEMATrend          = 200;        // EMA xu hướng
+input int      InpEMAMajor          = 633;        // EMA lớn
+
+input int      InpSwingBars         = 5;          // Số nến để xác định swing (tối thiểu 3)
+input int      InpTakeProfit1       = 25;         // Pips chốt lô 1
+input int      InpTakeProfit2       = 50;         // Pips chốt lô 2 (mục tiêu)
+input int      InpStopLossPips      = 25;         // Stop loss cơ bản (pips)
+input int      InpTrailingStart     = 20;         // Bắt đầu trailing khi lời (pips)
+input int      InpTrailingStep      = 10;         // Khoảng cách trailing (pips)
+
+// Time filter
+input bool     InpUseTimeFilter     = false;      // Bật/tắt lọc giờ
+input int      InpStartHour         = 8;          // Giờ bắt đầu (giờ server)
+input int      InpEndHour           = 20;         // Giờ kết thúc
+
+// --- Global variables ---
+CTrade         trade;
+int            handleEMA12, handleEMA36, handleEMA200, handleEMA633;
+double         ema12[], ema36[], ema200[], ema633[];
+datetime       lastBarTime = 0;
+double         haOpen[], haHigh[], haLow[], haClose[]; // Heikin-Ashi buffers
+
+// Cấu trúc lưu thông tin lệnh
+struct TradeInfo {
+   ulong   ticket1, ticket2, ticket3;
+   double  openPrice;
+   double  sl;           // stop loss ban đầu
+   int     part;         // 1,2,3 đã chốt phần nào?
+   double  tp1, tp2;     // mức tp cố định cho phần 1 và 2
+   bool    isBuy;
+   datetime entryTime;
+} currentTrade;
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit() {
+   // Tạo handle cho các EMA
+   handleEMA12 = iMA(_Symbol, PERIOD_CURRENT, InpEMAFast, 0, MODE_EMA, PRICE_CLOSE);
+   handleEMA36 = iMA(_Symbol, PERIOD_CURRENT, InpEMASlow, 0, MODE_EMA, PRICE_CLOSE);
+   handleEMA200 = iMA(_Symbol, PERIOD_CURRENT, InpEMATrend, 0, MODE_EMA, PRICE_CLOSE);
+   handleEMA633 = iMA(_Symbol, PERIOD_CURRENT, InpEMAMajor, 0, MODE_EMA, PRICE_CLOSE);
+   
+   if(handleEMA12 == INVALID_HANDLE || handleEMA36 == INVALID_HANDLE ||
+      handleEMA200 == INVALID_HANDLE || handleEMA633 == INVALID_HANDLE) {
+      Print("Lỗi tạo handle EMA");
+      return INIT_FAILED;
+   }
+   
+   // Cấu hình trade
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(10);
+   
+   // Khởi tạo currentTrade
+   ResetCurrentTrade();
+   
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick() {
+   // Chỉ kiểm tra khi có nến mới (giảm tải)
+   if(!IsNewBar()) return;
+   
+   // Cập nhật dữ liệu
+   UpdateIndicators();
+   
+   // Lọc giờ
+   if(InpUseTimeFilter && !IsTradingTime()) return;
+   
+   // Kiểm tra lệnh hiện tại
+   if(currentTrade.ticket1 == 0 && currentTrade.ticket2 == 0 && currentTrade.ticket3 == 0) {
+      // Không có lệnh nào -> tìm tín hiệu mới
+      CheckForSignal();
+   } else {
+      // Có lệnh -> quản lý trailing và chốt lời
+      ManageTrade();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Reset cấu trúc lệnh                                              |
+//+------------------------------------------------------------------+
+void ResetCurrentTrade() {
+   currentTrade.ticket1 = 0;
+   currentTrade.ticket2 = 0;
+   currentTrade.ticket3 = 0;
+   currentTrade.part = 0;
+}
+
+//+------------------------------------------------------------------+
+//| Kiểm tra nến mới (M5)                                            |
+//+------------------------------------------------------------------+
+bool IsNewBar() {
+   datetime currentBar = iTime(_Symbol, PERIOD_CURRENT, 0);
+   if(currentBar != lastBarTime) {
+      lastBarTime = currentBar;
+      return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Cập nhật giá trị các chỉ báo                                     |
+//+------------------------------------------------------------------+
+void UpdateIndicators() {
+   // EMA buffers
+   ArraySetAsSeries(ema12, true);
+   ArraySetAsSeries(ema36, true);
+   ArraySetAsSeries(ema200, true);
+   ArraySetAsSeries(ema633, true);
+   CopyBuffer(handleEMA12, 0, 0, 3, ema12);
+   CopyBuffer(handleEMA36, 0, 0, 3, ema36);
+   CopyBuffer(handleEMA200, 0, 0, 3, ema200);
+   CopyBuffer(handleEMA633, 0, 0, 3, ema633);
+   
+   // Tính nến Heikin-Ashi
+   CalculateHeikinAshi();
+}
+
+//+------------------------------------------------------------------+
+//| Tính nến Heikin-Ashi từ dữ liệu thô                             |
+//+------------------------------------------------------------------+
+void CalculateHeikinAshi() {
+   // Cần dữ liệu giá thô (open, high, low, close) cho 2 nến gần nhất
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+   CopyRates(_Symbol, PERIOD_CURRENT, 0, 3, rates);
+   
+   ArrayResize(haOpen, 3);
+   ArrayResize(haHigh, 3);
+   ArrayResize(haLow, 3);
+   ArrayResize(haClose, 3);
+   
+   // Nến HA đầu tiên (nến 0) lấy giá thô làm giá HA
+   haOpen[0] = rates[0].open;
+   haClose[0] = (rates[0].open + rates[0].high + rates[0].low + rates[0].close) / 4.0;
+   haHigh[0] = rates[0].high;
+   haLow[0] = rates[0].low;
+   
+   // Tính cho nến 1 và 2 theo công thức Heikin-Ashi
+   for(int i = 1; i <= 2; i++) {
+      haOpen[i] = (haOpen[i-1] + haClose[i-1]) / 2.0;
+      haClose[i] = (rates[i].open + rates[i].high + rates[i].low + rates[i].close) / 4.0;
+      haHigh[i] = MathMax(rates[i].high, MathMax(haOpen[i], haClose[i]));
+      haLow[i]  = MathMin(rates[i].low,  MathMin(haOpen[i], haClose[i]));
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Kiểm tra giờ giao dịch                                           |
+//+------------------------------------------------------------------+
+bool IsTradingTime() {
+   datetime now = TimeCurrent();
+   MqlDateTime tm;
+   TimeToStruct(now, tm);
+   int hour = tm.hour;
+   return (hour >= InpStartHour && hour <= InpEndHour);
+}
+
+//+------------------------------------------------------------------+
+//| Phát hiện swing high/low                                        |
+//+------------------------------------------------------------------+
+bool IsSwingHigh(int shift) {
+   // Nến tại shift là swing high nếu cao hơn 2 nến trước và 2 nến sau
+   double highCenter = haHigh[shift];
+   double highLeft1  = haHigh[shift+1];
+   double highLeft2  = haHigh[shift+2];
+   double highRight1 = haHigh[shift-1];
+   double highRight2 = haHigh[shift-2];
+   return (highCenter > highLeft1 && highCenter > highLeft2 && 
+           highCenter > highRight1 && highCenter > highRight2);
+}
+
+bool IsSwingLow(int shift) {
+   double lowCenter = haLow[shift];
+   double lowLeft1  = haLow[shift+1];
+   double lowLeft2  = haLow[shift+2];
+   double lowRight1 = haLow[shift-1];
+   double lowRight2 = haLow[shift-2];
+   return (lowCenter < lowLeft1 && lowCenter < lowLeft2 && 
+           lowCenter < lowRight1 && lowCenter < lowRight2);
+}
+
+//+------------------------------------------------------------------+
+//| Xác định mô hình 1-2-3 (trả về true nếu có tín hiệu mua/bán)    |
+//+------------------------------------------------------------------+
+bool Detect123Pattern(bool &buySignal, bool &sellSignal) {
+   buySignal = false;
+   sellSignal = false;
+   
+   // Cần tìm 3 swing gần nhất: swing high và swing low xen kẽ
+   // Đơn giản: kiểm tra nến hiện tại (shift 0) có phá vỡ đường nối 2-3 không?
+   // Ở đây ta lấy 2 swing gần nhất: swing high và swing low
+   // Thực tế cần logic phức tạp hơn, nhưng để demo, ta dùng điều kiện đơn giản:
+   // Nếu giá HA đóng cửa vượt qua đường EMA 12 và 36 và có dấu hiệu phá vỡ, tạm coi là tín hiệu.
+   // Tốt nhất nên tích hợp ZigZag, nhưng sẽ làm EA nặng.
+   
+   // Tạm thời: tín hiệu mua khi EMA12 cắt lên EMA36 và giá HA đóng cửa > EMA12 và EMA36
+   // và giá HA đóng cửa > EMA200 (uptrend)
+   if(ema12[1] <= ema36[1] && ema12[0] > ema36[0] && haClose[0] > ema12[0] && haClose[0] > ema200[0]) {
+      buySignal = true;
+   }
+   // Tín hiệu bán khi EMA12 cắt xuống EMA36 và giá HA đóng cửa < EMA12 và EMA36 và < EMA200
+   if(ema12[1] >= ema36[1] && ema12[0] < ema36[0] && haClose[0] < ema12[0] && haClose[0] < ema200[0]) {
+      sellSignal = true;
+   }
+   
+   return (buySignal || sellSignal);
+}
+
+//+------------------------------------------------------------------+
+//| Kiểm tra tín hiệu và vào lệnh                                   |
+//+------------------------------------------------------------------+
+void CheckForSignal() {
+   bool buy = false, sell = false;
+   if(!Detect123Pattern(buy, sell)) return;
+   
+   // Tính khối lượng lot cho 3 phần (tổng risk = InpBaseRiskPercent)
+   double accountBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskAmount = accountBalance * InpBaseRiskPercent / 100.0;
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double slPoints = InpStopLossPips * 10; // nhân với 10 vì _Point cho 5 chữ số thập phân?
+   // Thực tế: _Point = 0.0001 với 4 chữ số, 0.00001 với 5 chữ số. Cần điều chỉnh.
+   // Ở đây dùng pips chuẩn (10 điểm cho 5 số)
+   double lotSize = riskAmount / (slPoints * tickValue);
+   lotSize = NormalizeDouble(lotSize, 2);
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   lotSize = MathMax(minLot, MathMin(maxLot, lotSize));
+   
+   // Chia làm 3 phần (có thể không bằng nhau)
+   double lot1 = NormalizeDouble(lotSize * 0.4, 2); // 40% cho phần 1
+   double lot2 = NormalizeDouble(lotSize * 0.3, 2); // 30% cho phần 2
+   double lot3 = lotSize - lot1 - lot2;             // phần còn lại
+   if(lot1 < minLot) lot1 = minLot;
+   if(lot2 < minLot) lot2 = minLot;
+   if(lot3 < minLot) lot3 = minLot;
+   
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   
+   if(buy) {
+      // Tính stop loss (dưới swing low gần nhất hoặc dưới EMA)
+      double sl = GetStopLossBuy();
+      if(sl == 0) sl = ask - InpStopLossPips * _Point * 10;
+      
+      double tp1 = ask + InpTakeProfit1 * _Point * 10;
+      double tp2 = ask + InpTakeProfit2 * _Point * 10;
+      // TP3 không cố định, sẽ trailing
+      
+      // Vào 3 lệnh
+      if(trade.Buy(lot1, _Symbol, ask, sl, tp1, "STFX_1")) {
+         currentTrade.ticket1 = trade.ResultOrder();
+      }
+      if(trade.Buy(lot2, _Symbol, ask, sl, tp2, "STFX_2")) {
+         currentTrade.ticket2 = trade.ResultOrder();
+      }
+      if(trade.Buy(lot3, _Symbol, ask, sl, 0, "STFX_3")) {
+         currentTrade.ticket3 = trade.ResultOrder();
+         currentTrade.openPrice = ask;
+         currentTrade.sl = sl;
+         currentTrade.part = 0;
+         currentTrade.isBuy = true;
+         currentTrade.entryTime = TimeCurrent();
+      }
+   }
+   
+   if(sell) {
+      double sl = GetStopLossSell();
+      if(sl == 0) sl = bid + InpStopLossPips * _Point * 10;
+      
+      double tp1 = bid - InpTakeProfit1 * _Point * 10;
+      double tp2 = bid - InpTakeProfit2 * _Point * 10;
+      
+      if(trade.Sell(lot1, _Symbol, bid, sl, tp1, "STFX_1")) {
+         currentTrade.ticket1 = trade.ResultOrder();
+      }
+      if(trade.Sell(lot2, _Symbol, bid, sl, tp2, "STFX_2")) {
+         currentTrade.ticket2 = trade.ResultOrder();
+      }
+      if(trade.Sell(lot3, _Symbol, bid, sl, 0, "STFX_3")) {
+         currentTrade.ticket3 = trade.ResultOrder();
+         currentTrade.openPrice = bid;
+         currentTrade.sl = sl;
+         currentTrade.part = 0;
+         currentTrade.isBuy = false;
+         currentTrade.entryTime = TimeCurrent();
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Tính stop loss cho lệnh mua (dựa trên swing low và EMA)        |
+//+------------------------------------------------------------------+
+double GetStopLossBuy() {
+   // Tìm swing low gần nhất trong 20 nến
+   double lowest = haLow[0];
+   for(int i=1; i<20; i++) {
+      if(IsSwingLow(i) && haLow[i] < lowest) lowest = haLow[i];
+   }
+   // Stop loss dưới swing low một khoảng nhỏ
+   return lowest - 2 * _Point * 10;
+}
+
+double GetStopLossSell() {
+   double highest = haHigh[0];
+   for(int i=1; i<20; i++) {
+      if(IsSwingHigh(i) && haHigh[i] > highest) highest = haHigh[i];
+   }
+   return highest + 2 * _Point * 10;
+}
+
+//+------------------------------------------------------------------+
+//| Quản lý trailing stop và chốt lời cho lô 3                      |
+//+------------------------------------------------------------------+
+void ManageTrade() {
+   if(currentTrade.ticket3 == 0) return; // không còn lệnh nào
+   
+   // Kiểm tra xem lệnh 1 và 2 đã đóng chưa
+   bool part1Closed = !PositionSelectByTicket(currentTrade.ticket1);
+   bool part2Closed = !PositionSelectByTicket(currentTrade.ticket2);
+   
+   // Cập nhật trailing stop cho lệnh 3
+   if(PositionSelectByTicket(currentTrade.ticket3)) {
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentPrice = (currentTrade.isBuy) ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double openPrice = currentTrade.openPrice;
+      double profitPips = (currentTrade.isBuy) ? (currentPrice - openPrice) / (_Point*10) : (openPrice - currentPrice) / (_Point*10);
+      
+      // Nếu đã có lời hơn InpTrailingStart, bắt đầu trailing
+      if(profitPips >= InpTrailingStart) {
+         double newSL;
+         if(currentTrade.isBuy) {
+            newSL = currentPrice - InpTrailingStep * _Point * 10;
+            if(newSL > currentSL) {
+               trade.PositionModify(currentTrade.ticket3, newSL, 0);
+            }
+         } else {
+            newSL = currentPrice + InpTrailingStep * _Point * 10;
+            if(newSL < currentSL || currentSL == 0) {
+               trade.PositionModify(currentTrade.ticket3, newSL, 0);
+            }
+         }
+      }
+      
+      // Kiểm tra đảo chiều để thoát lệnh 3
+      // Nếu có tín hiệu ngược lại (ví dụ buy đang mở mà có tín hiệu sell), đóng lệnh 3
+      bool buySignalNow = false, sellSignalNow = false;
+      Detect123Pattern(buySignalNow, sellSignalNow);
+      if(currentTrade.isBuy && sellSignalNow) {
+         trade.PositionClose(currentTrade.ticket3);
+         currentTrade.ticket3 = 0;
+      }
+      if(!currentTrade.isBuy && buySignalNow) {
+         trade.PositionClose(currentTrade.ticket3);
+         currentTrade.ticket3 = 0;
+      }
+   }
+   
+   // Nếu cả 3 lệnh đều đóng, reset
+   if(!PositionSelectByTicket(currentTrade.ticket1) && 
+      !PositionSelectByTicket(currentTrade.ticket2) && 
+      !PositionSelectByTicket(currentTrade.ticket3)) {
+      ResetCurrentTrade();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason) {
+   IndicatorRelease(handleEMA12);
+   IndicatorRelease(handleEMA36);
+   IndicatorRelease(handleEMA200);
+   IndicatorRelease(handleEMA633);
+}

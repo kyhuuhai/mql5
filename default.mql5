@@ -1,0 +1,441 @@
+//+------------------------------------------------------------------+
+//|                                          M5_H1_Trend_Advanced.mq5|
+//|                                    Phiên bản nâng cao - Full tính năng |
+//+------------------------------------------------------------------+
+#property copyright "Trading Bot"
+#property version   "3.00"
+#property description "EA giao dịch M5 theo xu hướng H1 - RR 1:2, RSI, ADX, Time filter, Dynamic risk"
+
+#include <Trade\Trade.mqh>
+
+// --- INPUT PARAMETERS ---
+// Risk Management
+input double   InpBaseRiskPercent  = 1.0;        // % rủi ro cơ bản mỗi lệnh
+input double   InpMaxRiskPercent   = 2.0;        // % rủi ro tối đa khi tăng động
+input int      InpConsecutiveWins  = 3;          // Số lần thắng liên tiếp để tăng risk
+input double   InpRiskMultiplier   = 1.5;        // Hệ số nhân risk sau chuỗi thắng
+input int      InpTrailingStart    = 20;         // Bắt đầu trailing khi lời (pips)
+input int      InpTrailingStop     = 15;         // Khoảng cách trailing (pips)
+
+// Strategy Parameters
+input int      InpMAPeriod         = 200;        // EMA period cho H1
+input int      InpRSIPeriod        = 9;          // RSI period (có thể đổi 14 để test)
+input int      InpRSIOverbought    = 70;         // Ngưỡng quá mua
+input int      InpRSIOversold      = 30;         // Ngưỡng quá bán
+input int      InpBBPeriod         = 20;         // Bollinger Bands period
+input double   InpBBDeviation      = 2.0;        // Bollinger Bands độ lệch
+input int      InpSwingBars        = 3;          // Số nến để xác định swing (2 hoặc 3)
+
+// Filters
+input bool     InpUseADXFilter     = true;       // Bật/tắt bộ lọc ADX
+input int      InpADXPeriod        = 14;         // ADX period
+input int      InpADXThreshold     = 25;         // Ngưỡng ADX để xác nhận xu hướng mạnh
+input bool     InpUseTimeFilter    = true;       // Bật/tắt bộ lọc giờ giao dịch
+input int      InpStartHour        = 8;          // Giờ bắt đầu (giờ server)
+input int      InpEndHour          = 20;         // Giờ kết thúc (giờ server)
+
+// Trading Settings
+input int      InpMagicNumber      = 202403;     // Magic number
+input bool     InpUseNewsFilter    = false;      // Dự phòng
+
+// --- GLOBAL VARIABLES ---
+int            handleMA_H1;
+int            handleRSI_M5;
+int            handleBB_M5;
+int            handleADX_H1;
+datetime       lastBarTime = 0;
+CTrade         trade;
+
+int            consecutiveWins = 0;              // Đếm số lệnh thắng liên tiếp
+ulong          lastTicket = 0;                    // Ticket của lệnh cuối cùng để theo dõi kết quả
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   // Khởi tạo indicators
+   handleMA_H1 = iMA(_Symbol, PERIOD_H1, InpMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   if(handleMA_H1 == INVALID_HANDLE) {
+      Print("Lỗi tạo handle MA");
+      return INIT_FAILED;
+   }
+   
+   handleRSI_M5 = iRSI(_Symbol, PERIOD_M5, InpRSIPeriod, PRICE_CLOSE);
+   if(handleRSI_M5 == INVALID_HANDLE) {
+      Print("Lỗi tạo handle RSI");
+      return INIT_FAILED;
+   }
+   
+   handleBB_M5 = iBands(_Symbol, PERIOD_M5, InpBBPeriod, 0, InpBBDeviation, PRICE_CLOSE);
+   if(handleBB_M5 == INVALID_HANDLE) {
+      Print("Lỗi tạo handle Bollinger Bands");
+      return INIT_FAILED;
+   }
+   
+   if(InpUseADXFilter) {
+      handleADX_H1 = iADX(_Symbol, PERIOD_H1, InpADXPeriod);
+      if(handleADX_H1 == INVALID_HANDLE) {
+         Print("Lỗi tạo handle ADX");
+         return INIT_FAILED;
+      }
+   }
+   
+   trade.SetExpertMagicNumber(InpMagicNumber);
+   trade.SetDeviationInPoints(10);
+   
+   Print("EA khởi tạo thành công. RSI period = ", InpRSIPeriod, ", ADX filter = ", InpUseADXFilter);
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // Chỉ giao dịch khi có nến mới M5
+   if(!IsNewBar()) return;
+   
+   // Kiểm tra bộ lọc giờ
+   if(InpUseTimeFilter && !IsTradingTime()) return;
+   
+   // Kiểm tra ADX nếu bật
+   if(InpUseADXFilter && !IsStrongTrend()) return;
+   
+   // Chỉ giao dịch khi không có lệnh đang mở
+   if(CountOpenPositions() > 0) return;
+   
+   // Lấy dữ liệu indicators
+   double maH1 = GetMA_H1();
+   double rsiM5 = GetRSI_M5();
+   double bbUpper, bbMiddle, bbLower;
+   GetBB_M5(bbUpper, bbMiddle, bbLower);
+   
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double closeH1 = GetCloseH1();
+   
+   bool isUptrend = (closeH1 > maH1);
+   bool isDowntrend = (closeH1 < maH1);
+   
+   // --- Tín hiệu BUY ---
+   if(isUptrend && rsiM5 < InpRSIOversold && bid <= bbLower) {
+      double sl = GetLowestLow(InpSwingBars);
+      if(OpenBuy(ask, sl)) {
+         Print("Mở lệnh BUY tại ", ask, " | SL: ", sl, " | RSI: ", rsiM5);
+      }
+   }
+   
+   // --- Tín hiệu SELL ---
+   if(isDowntrend && rsiM5 > InpRSIOverbought && bid >= bbUpper) {
+      double sl = GetHighestHigh(InpSwingBars);
+      if(OpenSell(bid, sl)) {
+         Print("Mở lệnh SELL tại ", bid, " | SL: ", sl, " | RSI: ", rsiM5);
+      }
+   }
+   
+   // Kiểm tra trailing stop cho các lệnh đang mở
+   ManageTrailingStop();
+   
+   // Cập nhật kết quả lệnh cuối cùng (nếu có)
+   UpdateConsecutiveWins();
+}
+
+//+------------------------------------------------------------------+
+//| Kiểm tra nến mới                                                 |
+//+------------------------------------------------------------------+
+bool IsNewBar()
+{
+   datetime currentBarTime = iTime(_Symbol, PERIOD_M5, 0);
+   if(currentBarTime != lastBarTime) {
+      lastBarTime = currentBarTime;
+      return true;
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Kiểm tra giờ giao dịch                                           |
+//+------------------------------------------------------------------+
+bool IsTradingTime()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime tm;
+   TimeToStruct(now, tm);
+   int hour = tm.hour;
+   int minute = tm.min;
+   
+   // Chuyển đổi giờ phút thành số phút từ đầu ngày
+   int currentMinutes = hour * 60 + minute;
+   int startMinutes = InpStartHour * 60;
+   int endMinutes = InpEndHour * 60;
+   
+   return (currentMinutes >= startMinutes && currentMinutes <= endMinutes);
+}
+
+//+------------------------------------------------------------------+
+//| Kiểm tra xu hướng mạnh bằng ADX (trên H1)                       |
+//+------------------------------------------------------------------+
+bool IsStrongTrend()
+{
+   if(!InpUseADXFilter) return true;
+   
+   double adx[];
+   ArraySetAsSeries(adx, true);
+   if(CopyBuffer(handleADX_H1, 0, 0, 1, adx) <= 0) return false;
+   
+   return (adx[0] >= InpADXThreshold);
+}
+
+//+------------------------------------------------------------------+
+//| Đếm số lệnh đang mở                                             |
+//+------------------------------------------------------------------+
+int CountOpenPositions()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--) {
+      if(PositionGetSymbol(i) == _Symbol && 
+         PositionGetInteger(POSITION_MAGIC) == InpMagicNumber) {
+         count++;
+      }
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| Lấy giá đóng H1                                                  |
+//+------------------------------------------------------------------+
+double GetCloseH1()
+{
+   double close[];
+   ArraySetAsSeries(close, true);
+   if(CopyClose(_Symbol, PERIOD_H1, 0, 1, close) <= 0) return 0;
+   return close[0];
+}
+
+//+------------------------------------------------------------------+
+//| Lấy giá trị MA H1                                                |
+//+------------------------------------------------------------------+
+double GetMA_H1()
+{
+   double ma[];
+   ArraySetAsSeries(ma, true);
+   if(CopyBuffer(handleMA_H1, 0, 0, 1, ma) <= 0) return 0;
+   return ma[0];
+}
+
+//+------------------------------------------------------------------+
+//| Lấy giá trị RSI M5                                               |
+//+------------------------------------------------------------------+
+double GetRSI_M5()
+{
+   double rsi[];
+   ArraySetAsSeries(rsi, true);
+   if(CopyBuffer(handleRSI_M5, 0, 0, 1, rsi) <= 0) return 50;
+   return rsi[0];
+}
+
+//+------------------------------------------------------------------+
+//| Lấy giá trị Bollinger Bands M5                                   |
+//+------------------------------------------------------------------+
+void GetBB_M5(double &upper, double &middle, double &lower)
+{
+   double up[], mid[], low[];
+   ArraySetAsSeries(up, true);
+   ArraySetAsSeries(mid, true);
+   ArraySetAsSeries(low, true);
+   
+   CopyBuffer(handleBB_M5, 1, 0, 1, up);
+   CopyBuffer(handleBB_M5, 0, 0, 1, mid);
+   CopyBuffer(handleBB_M5, 2, 0, 1, low);
+   
+   upper = (ArraySize(up) > 0) ? up[0] : 0;
+   middle = (ArraySize(mid) > 0) ? mid[0] : 0;
+   lower = (ArraySize(low) > 0) ? low[0] : 0;
+}
+
+//+------------------------------------------------------------------+
+//| Lấy đáy thấp nhất trong số nến gần nhất                         |
+//+------------------------------------------------------------------+
+double GetLowestLow(int bars)
+{
+   double low[];
+   ArraySetAsSeries(low, true);
+   if(CopyLow(_Symbol, PERIOD_M5, 1, bars, low) <= 0) return 0;
+   
+   double lowest = low[0];
+   for(int i = 1; i < bars; i++) {
+      if(low[i] < lowest) lowest = low[i];
+   }
+   return lowest;
+}
+
+//+------------------------------------------------------------------+
+//| Lấy đỉnh cao nhất trong số nến gần nhất                         |
+//+------------------------------------------------------------------+
+double GetHighestHigh(int bars)
+{
+   double high[];
+   ArraySetAsSeries(high, true);
+   if(CopyHigh(_Symbol, PERIOD_M5, 1, bars, high) <= 0) return 0;
+   
+   double highest = high[0];
+   for(int i = 1; i < bars; i++) {
+      if(high[i] > highest) highest = high[i];
+   }
+   return highest;
+}
+
+//+------------------------------------------------------------------+
+//| Tính % risk động dựa trên chuỗi thắng                           |
+//+------------------------------------------------------------------+
+double GetDynamicRiskPercent()
+{
+   double risk = InpBaseRiskPercent;
+   if(consecutiveWins >= InpConsecutiveWins) {
+      risk = MathMin(risk * InpRiskMultiplier, InpMaxRiskPercent);
+   }
+   return risk;
+}
+
+//+------------------------------------------------------------------+
+//| Mở lệnh BUY với RR = 1:2                                        |
+//+------------------------------------------------------------------+
+bool OpenBuy(double entry, double sl)
+{
+   double riskPercent = GetDynamicRiskPercent();
+   double lot = CalculateLotSize(entry, sl, riskPercent, POSITION_TYPE_BUY);
+   if(lot <= 0) return false;
+   
+   double tp = entry + (entry - sl) * 2.0;  // RR = 1:2
+   
+   bool result = trade.Buy(lot, _Symbol, entry, sl, tp, "M5_H1_Trend_Adv");
+   if(result) {
+      lastTicket = trade.ResultOrder();
+   }
+   return result;
+}
+
+//+------------------------------------------------------------------+
+//| Mở lệnh SELL với RR = 1:2                                       |
+//+------------------------------------------------------------------+
+bool OpenSell(double entry, double sl)
+{
+   double riskPercent = GetDynamicRiskPercent();
+   double lot = CalculateLotSize(entry, sl, riskPercent, POSITION_TYPE_SELL);
+   if(lot <= 0) return false;
+   
+   double tp = entry - (sl - entry) * 2.0;
+   
+   bool result = trade.Sell(lot, _Symbol, entry, sl, tp, "M5_H1_Trend_Adv");
+   if(result) {
+      lastTicket = trade.ResultOrder();
+   }
+   return result;
+}
+
+//+------------------------------------------------------------------+
+//| Tính khối lượng lot dựa trên risk %                             |
+//+------------------------------------------------------------------+
+double CalculateLotSize(double entry, double sl, double riskPercent, ENUM_POSITION_TYPE type)
+{
+   double accountBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskAmount = accountBalance * riskPercent / 100.0;
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   
+   double slPoints;
+   if(type == POSITION_TYPE_BUY) {
+      slPoints = (entry - sl) / _Point;
+   } else {
+      slPoints = (sl - entry) / _Point;
+   }
+   
+   if(slPoints <= 0 || tickValue <= 0) return 0;
+   
+   double lot = riskAmount / (slPoints * tickValue);
+   lot = NormalizeDouble(lot, 2);
+   
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   lot = MathMax(minLot, MathMin(maxLot, lot));
+   
+   return lot;
+}
+
+//+------------------------------------------------------------------+
+//| Quản lý trailing stop                                            |
+//+------------------------------------------------------------------+
+void ManageTrailingStop()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--) {
+      if(PositionGetSymbol(i) != _Symbol) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+      
+      ulong ticket = PositionGetTicket(i);
+      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentTP = PositionGetDouble(POSITION_TP);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      
+      if(profit <= 0) continue;
+      
+      if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) {
+         double currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+         double newSL = currentPrice - InpTrailingStop * _Point;
+         
+         if(newSL > currentSL && (currentPrice - openPrice) >= InpTrailingStart * _Point) {
+            trade.PositionModify(ticket, newSL, currentTP);
+            Print("Trailing BUY: SL mới = ", newSL);
+         }
+      }
+      else if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL) {
+         double currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+         double newSL = currentPrice + InpTrailingStop * _Point;
+         
+         if((newSL < currentSL || currentSL == 0) && (openPrice - currentPrice) >= InpTrailingStart * _Point) {
+            trade.PositionModify(ticket, newSL, currentTP);
+            Print("Trailing SELL: SL mới = ", newSL);
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Cập nhật số lệnh thắng liên tiếp dựa trên lệnh cuối cùng        |
+//+------------------------------------------------------------------+
+void UpdateConsecutiveWins()
+{
+   // Nếu không có lệnh mới, thoát
+   if(lastTicket == 0) return;
+   
+   // Kiểm tra xem lệnh cuối cùng đã đóng chưa
+   if(HistorySelect(0, TimeCurrent())) {
+      int total = HistoryDealsTotal();
+      for(int i = total - 1; i >= 0; i--) {
+         ulong dealTicket = HistoryDealGetTicket(i);
+         if(dealTicket == lastTicket) {
+            double profit = HistoryDealGetDouble(dealTicket, DEAL_PROFIT);
+            if(profit > 0) {
+               consecutiveWins++;
+            } else {
+               consecutiveWins = 0;
+            }
+            lastTicket = 0;  // Reset để không xử lý lại
+            break;
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   IndicatorRelease(handleMA_H1);
+   IndicatorRelease(handleRSI_M5);
+   IndicatorRelease(handleBB_M5);
+   if(InpUseADXFilter) IndicatorRelease(handleADX_H1);
+   Print("EA kết thúc. Lý do: ", reason);
+}
+//+------------------------------------------------------------------+
