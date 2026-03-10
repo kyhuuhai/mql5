@@ -1,0 +1,343 @@
+//+------------------------------------------------------------------+
+//|                                                   Scalper_EMA_RSI_M5 |
+//|                                                Version 3.0 - Tăng tần suất |
+//+------------------------------------------------------------------+
+#property copyright "Your Name"
+#property version   "3.00"
+#property description "Scalping EA with flexible entry conditions"
+#property strict
+
+#include <Trade/Trade.mqh>
+
+//--- Input parameters
+input string   TrendSettings = "--- Trend Settings (H1) ---";
+input int      InpTrendEMA1 = 20;             // Fast EMA period (H1)
+input int      InpTrendEMA2 = 50;             // Slow EMA period (H1)
+
+input string   PullbackSettings = "--- Pullback Settings (M5) ---";
+input int      InpPullbackEMA = 20;           // EMA period for pullback (M5)
+input int      InpPullbackMode = 1;            // Pullback mode: 0 - must cross EMA, 1 - within distance, 2 - any distance
+input double   InpPullbackDistance = 1.0;      // Max distance from EMA (in ATR units) for mode 1
+
+input string   RSISettings = "--- RSI Settings (M5) ---";
+input int      InpRSIPeriod = 14;              // RSI period
+input double   InpOversoldLevel = 30;           // Oversold level
+input double   InpOverboughtLevel = 70;         // Overbought level
+input int      InpRSIMode = 1;                  // RSI mode: 0 - cross back, 1 - in zone + candle direction, 2 - only zone
+
+input string   ATRSettings = "--- ATR Settings (M5) ---";
+input int      InpATRPeriod = 14;               // ATR period
+input double   InpATRMultiplier = 1.5;           // ATR multiplier for SL distance
+input int      InpMinSLPoints = 100;             // Minimum SL distance in points (10 pips)
+
+input string   TradeManagement = "--- Trade Management ---";
+input double   InpRiskPercent = 1.0;             // Risk % per trade (0 = disable)
+input double   InpFixedLot = 0.01;                // Fixed lot (if >0, overrides risk%)
+input int      InpTPMode = 1;                     // TP mode: 0 - Swing High/Low, 1 - Fixed R:R
+input double   InpFixedRR = 1.5;                   // Fixed Risk:Reward ratio (if mode 1)
+input int      InpSwingLookback = 10;              // Bars to look for swing points
+input int      InpMaxSpread = 100;                  // Maximum allowed spread (in points)
+input bool     InpUseTimeFilter = false;            // Use time filter (GMT)?
+input int      InpStartHour = 8;                    // Start hour (GMT)
+input int      InpEndHour = 22;                     // End hour (GMT)
+input int      InpMagicNumber = 20777;              // EA magic number
+input string   InpTradeComment = "Scalper EA";      // Trade comment
+
+//--- Global variables
+CTrade         Trade;
+datetime       lastBarTime = 0;
+int            emaTrendFastHandle, emaTrendSlowHandle, emaPullbackHandle, rsiHandle, atrHandle;
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   Trade.SetExpertMagicNumber(InpMagicNumber);
+   Trade.SetDeviationInPoints(10);
+
+   emaTrendFastHandle = iMA(_Symbol, PERIOD_H1, InpTrendEMA1, 0, MODE_EMA, PRICE_CLOSE);
+   emaTrendSlowHandle = iMA(_Symbol, PERIOD_H1, InpTrendEMA2, 0, MODE_EMA, PRICE_CLOSE);
+   emaPullbackHandle = iMA(_Symbol, PERIOD_CURRENT, InpPullbackEMA, 0, MODE_EMA, PRICE_CLOSE);
+   rsiHandle = iRSI(_Symbol, PERIOD_CURRENT, InpRSIPeriod, PRICE_CLOSE);
+   atrHandle = iATR(_Symbol, PERIOD_CURRENT, InpATRPeriod);
+
+   if(emaTrendFastHandle == INVALID_HANDLE || emaTrendSlowHandle == INVALID_HANDLE ||
+      emaPullbackHandle == INVALID_HANDLE || rsiHandle == INVALID_HANDLE || atrHandle == INVALID_HANDLE)
+   {
+      Print("Failed to create indicator handles.");
+      return INIT_FAILED;
+   }
+
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   IndicatorRelease(emaTrendFastHandle);
+   IndicatorRelease(emaTrendSlowHandle);
+   IndicatorRelease(emaPullbackHandle);
+   IndicatorRelease(rsiHandle);
+   IndicatorRelease(atrHandle);
+}
+
+//+------------------------------------------------------------------+
+//| Check time filter                                               |
+//+------------------------------------------------------------------+
+bool IsTimeAllowed()
+{
+   if(!InpUseTimeFilter) return true;
+   datetime now = TimeCurrent();
+   MqlDateTime dt;
+   TimeToStruct(now, dt);
+   int hour = dt.hour;
+   return (hour >= InpStartHour && hour < InpEndHour);
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // Check for new bar on M5
+   datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
+   if(currentBarTime == lastBarTime)
+      return;
+   lastBarTime = currentBarTime;
+
+   // Check spread
+   long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   if(spread > InpMaxSpread)
+   {
+      Print("Spread too high: ", spread);
+      return;
+   }
+
+   // Check time filter
+   if(!IsTimeAllowed())
+      return;
+
+   // Check if already have an open position
+   if(PositionSelectByMagic(InpMagicNumber, _Symbol))
+      return;
+
+   // Get trend from H1
+   double emaFastH1[], emaSlowH1[];
+   ArraySetAsSeries(emaFastH1, true);
+   ArraySetAsSeries(emaSlowH1, true);
+   if(CopyBuffer(emaTrendFastHandle, 0, 0, 2, emaFastH1) < 2 ||
+      CopyBuffer(emaTrendSlowHandle, 0, 0, 2, emaSlowH1) < 2)
+   {
+      Print("Failed to get H1 EMA data.");
+      return;
+   }
+
+   bool uptrend = (emaFastH1[1] > emaSlowH1[1]); // previous bar
+   bool downtrend = (emaFastH1[1] < emaSlowH1[1]);
+
+   // Get M5 data
+   double priceClose[], pullbackEMA[], rsi[], atr[];
+   ArraySetAsSeries(priceClose, true);
+   ArraySetAsSeries(pullbackEMA, true);
+   ArraySetAsSeries(rsi, true);
+   ArraySetAsSeries(atr, true);
+   if(CopyClose(_Symbol, PERIOD_CURRENT, 0, 2, priceClose) < 2 ||
+      CopyBuffer(emaPullbackHandle, 0, 0, 2, pullbackEMA) < 2 ||
+      CopyBuffer(rsiHandle, 0, 0, 2, rsi) < 2 ||
+      CopyBuffer(atrHandle, 0, 0, 1, atr) < 1)
+   {
+      Print("Failed to get M5 data.");
+      return;
+   }
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double atrValue = atr[0];
+
+   //--- BUY condition
+   if(uptrend)
+   {
+      bool pullbackOK = false;
+      // Pullback condition
+      if(InpPullbackMode == 0)
+         pullbackOK = (priceClose[1] <= pullbackEMA[1]); // must cross below
+      else if(InpPullbackMode == 1)
+         pullbackOK = (priceClose[1] <= pullbackEMA[1] + InpPullbackDistance * atrValue); // within distance
+      else // mode 2: any distance (always true, but we want some pullback? maybe just require price < EMA? use mode 1)
+         pullbackOK = true; // effectively no pullback filter, but we'll keep for flexibility
+
+      bool rsiOK = false;
+      // RSI condition
+      if(InpRSIMode == 0) // cross back
+         rsiOK = (rsi[1] <= InpOversoldLevel && rsi[0] > InpOversoldLevel);
+      else if(InpRSIMode == 1) // in zone + candle direction
+         rsiOK = (rsi[1] <= InpOversoldLevel && priceClose[0] > priceClose[1]); // oversold and current candle up
+      else // mode 2: only zone
+         rsiOK = (rsi[1] <= InpOversoldLevel);
+
+      if(pullbackOK && rsiOK)
+      {
+         // Calculate SL using ATR
+         double slDistance = fmax(atrValue * InpATRMultiplier, InpMinSLPoints * _Point);
+         double swingLow = FindSwingLow(InpSwingLookback);
+         double slPrice = swingLow - slDistance;
+
+         double tpPrice = 0;
+         if(InpTPMode == 0)
+         {
+            double swingHigh = FindSwingHigh(InpSwingLookback);
+            tpPrice = swingHigh + 2 * _Point;
+         }
+         else
+            tpPrice = ask + (ask - slPrice) * InpFixedRR;
+
+         double lot = CalculateLotSize(ORDER_TYPE_BUY, ask, ask - slPrice);
+         if(lot > 0)
+         {
+            Trade.Buy(lot, _Symbol, ask, slPrice, tpPrice, InpTradeComment);
+            if(Trade.ResultRetcode() == TRADE_RETCODE_DONE)
+               Print("Buy order placed. Lots: ", lot, " SL: ", slPrice, " TP: ", tpPrice);
+         }
+      }
+   }
+
+   //--- SELL condition
+   if(downtrend)
+   {
+      bool pullbackOK = false;
+      if(InpPullbackMode == 0)
+         pullbackOK = (priceClose[1] >= pullbackEMA[1]); // must cross above
+      else if(InpPullbackMode == 1)
+         pullbackOK = (priceClose[1] >= pullbackEMA[1] - InpPullbackDistance * atrValue); // within distance
+      else
+         pullbackOK = true;
+
+      bool rsiOK = false;
+      if(InpRSIMode == 0)
+         rsiOK = (rsi[1] >= InpOverboughtLevel && rsi[0] < InpOverboughtLevel);
+      else if(InpRSIMode == 1)
+         rsiOK = (rsi[1] >= InpOverboughtLevel && priceClose[0] < priceClose[1]);
+      else
+         rsiOK = (rsi[1] >= InpOverboughtLevel);
+
+      if(pullbackOK && rsiOK)
+      {
+         double slDistance = fmax(atrValue * InpATRMultiplier, InpMinSLPoints * _Point);
+         double swingHigh = FindSwingHigh(InpSwingLookback);
+         double slPrice = swingHigh + slDistance;
+
+         double tpPrice = 0;
+         if(InpTPMode == 0)
+         {
+            double swingLow = FindSwingLow(InpSwingLookback);
+            tpPrice = swingLow - 2 * _Point;
+         }
+         else
+            tpPrice = bid - (slPrice - bid) * InpFixedRR;
+
+         double lot = CalculateLotSize(ORDER_TYPE_SELL, bid, slPrice - bid);
+         if(lot > 0)
+         {
+            Trade.Sell(lot, _Symbol, bid, slPrice, tpPrice, InpTradeComment);
+            if(Trade.ResultRetcode() == TRADE_RETCODE_DONE)
+               Print("Sell order placed. Lots: ", lot, " SL: ", slPrice, " TP: ", tpPrice);
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Find the lowest low in the last N bars                           |
+//+------------------------------------------------------------------+
+double FindSwingLow(int lookback)
+{
+   double lowArr[];
+   if(CopyLow(_Symbol, PERIOD_CURRENT, 1, lookback, lowArr) > 0)
+   {
+      double minLow = lowArr[0];
+      for(int i = 1; i < ArraySize(lowArr); i++)
+         if(lowArr[i] < minLow) minLow = lowArr[i];
+      return minLow;
+   }
+   return 0;
+}
+
+//+------------------------------------------------------------------+
+//| Find the highest high in the last N bars                         |
+//+------------------------------------------------------------------+
+double FindSwingHigh(int lookback)
+{
+   double highArr[];
+   if(CopyHigh(_Symbol, PERIOD_CURRENT, 1, lookback, highArr) > 0)
+   {
+      double maxHigh = highArr[0];
+      for(int i = 1; i < ArraySize(highArr); i++)
+         if(highArr[i] > maxHigh) maxHigh = highArr[i];
+      return maxHigh;
+   }
+   return 0;
+}
+
+//+------------------------------------------------------------------+
+//| Calculate lot size based on risk percentage and check margin     |
+//+------------------------------------------------------------------+
+double CalculateLotSize(ENUM_ORDER_TYPE orderType, double price, double slPoints)
+{
+   if(slPoints <= 0) return 0;
+   if(InpFixedLot > 0)
+      return InpFixedLot;
+   if(InpRiskPercent <= 0) return 0;
+
+   double accountEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double riskAmount = accountEquity * InpRiskPercent / 100.0;
+   double tickValuePerLot = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double moneyPerPoint = tickValuePerLot / _Point;
+
+   double lot = riskAmount / (slPoints * moneyPerPoint);
+   lot = NormalizeDouble(lot, 2);
+
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   lot = fmax(minLot, fmin(lot, maxLot));
+
+   // Check margin and scale down if needed
+   double marginRequired;
+   double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   for(int i = 0; i < 5; i++)
+   {
+      if(OrderCalcMargin(orderType, _Symbol, lot, price, marginRequired))
+      {
+         if(marginRequired <= freeMargin)
+            break;
+      }
+      lot = NormalizeDouble(lot * 0.8, 2);
+      if(lot < minLot)
+      {
+         lot = 0;
+         break;
+      }
+   }
+   return lot;
+}
+
+//+------------------------------------------------------------------+
+//| Select a position by magic number and symbol                     |
+//+------------------------------------------------------------------+
+bool PositionSelectByMagic(int magic, string symbol)
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetString(POSITION_SYMBOL) == symbol &&
+            PositionGetInteger(POSITION_MAGIC) == magic)
+            return true;
+      }
+   }
+   return false;
+}
+//+------------------------------------------------------------------+
